@@ -19,6 +19,40 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y postgresql-client
 
+      - name: 'Preflight: verify DB secrets are present (no values printed)'
+        env:
+          # Populated from the same SUPABASE_DB_* secrets used by the real
+          # check. This step ONLY reports whether each secret arrived empty or
+          # set (and its length) — it never prints any secret value.
+          PGHOST: ${{ secrets.SUPABASE_DB_HOST }}
+          PGPORT: ${{ secrets.SUPABASE_DB_PORT }}
+          PGDATABASE: ${{ secrets.SUPABASE_DB_NAME }}
+          PGUSER: ${{ secrets.SUPABASE_DB_USER }}
+          PGPASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+        run: |
+          # Pure diagnostic: must never fail the job, so no `set -e` here.
+          echo "## Preflight: DB secret presence check" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "_Reports presence/length only. Secret VALUES are never printed._" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| GitHub secret | Status |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| --- | --- |" >> "$GITHUB_STEP_SUMMARY"
+          report() {
+            # $1 = GitHub secret name (for display), $2 = value length
+            if [ "$2" -eq 0 ]; then
+              echo "| $1 | ❌ EMPTY / not received |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "| $1 | ✅ set (length $2) |" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          }
+          report "SUPABASE_DB_HOST"     "${#PGHOST}"
+          report "SUPABASE_DB_PORT"     "${#PGPORT}"
+          report "SUPABASE_DB_NAME"     "${#PGDATABASE}"
+          report "SUPABASE_DB_USER"     "${#PGUSER}"
+          report "SUPABASE_DB_PASSWORD" "${#PGPASSWORD}"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "_If any row above is ❌ EMPTY, that repository secret is arriving empty to Actions and must be re-set in repo Settings → Secrets and variables → Actions._" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Run RLS Security Check
         env:
           # Direct database connection via libpq env vars, populated from the
