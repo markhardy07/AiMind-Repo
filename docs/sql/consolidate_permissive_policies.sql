@@ -1,0 +1,206 @@
+-- =============================================================================
+-- consolidate_permissive_policies.sql  —  STAGED analysis + DDL (NOT applied)
+-- =============================================================================
+-- Status
+--   NOT YET APPLIED. Version-controlled for human review. ALL DDL below is
+--   intentionally COMMENTED OUT. CI does not apply it.
+--
+-- Purpose
+--   Supabase's performance advisor `multiple_permissive_policies` flags tables
+--   with more than one PERMISSIVE policy for the same role + action (each is
+--   evaluated and OR'd per row). This file documents an access-PRESERVING
+--   consolidation for each flagged group, with the live BEFORE policies and a
+--   proposed AFTER, so a reviewer can decide per table.
+--
+-- RISK: RECOMMEND DEFER.
+--   Negligible performance benefit on these small tables, and consolidating a
+--   `FOR ALL` admin policy risks changing WRITE access. If applied, test as anon,
+--   as a normal user, and as admin for EVERY affected command (SELECT/INSERT/
+--   UPDATE/DELETE) before trusting it.
+--
+--   WHY THE NAIVE "ONE POLICY, OR'd USING" MERGE IS UNSAFE FOR `FOR ALL` PAIRS:
+--   Collapsing {admin FOR ALL} + {public/own FOR SELECT} into a single FOR ALL
+--   policy with USING (admin OR read_cond) also widens UPDATE/DELETE row
+--   visibility. WITH CHECK (admin) blocks INSERT/UPDATE of non-admin rows, but
+--   DELETE has NO WITH CHECK — so a non-admin could DELETE any row matching
+--   read_cond. The access-preserving fix is to SPLIT the admin FOR ALL into
+--   FOR INSERT / UPDATE / DELETE (admin-only) and merge ONLY the SELECT reads.
+--
+-- Advisor finding count: 20 rows = 11 distinct table groups (blog_slug_redirects
+-- is reported once per backend role; it is one logical group). Read-only snapshot
+-- of pg_policies taken 2026-12-18. All auth.*() calls are already wrapped.
+-- =============================================================================
+
+
+-- =============================================================================
+-- GROUP CLASS A — SAFE: both policies are FOR SELECT (merge reads only)
+-- =============================================================================
+
+-- -----------------------------------------------------------------------------
+-- public.capstone_submissions  (authenticated, SELECT)
+--   BEFORE:
+--     "Admins read all capstone submissions"  SELECT USING has_role((select auth.uid()),'admin')
+--     "Learners read own capstone submissions" SELECT USING (user_id = (select auth.uid()))
+--   AFTER (logic-preserving union of the two SELECT USING clauses):
+-- -----------------------------------------------------------------------------
+-- DROP POLICY "Admins read all capstone submissions"  ON public.capstone_submissions;
+-- DROP POLICY "Learners read own capstone submissions" ON public.capstone_submissions;
+-- CREATE POLICY "capstone_submissions_select_merged" ON public.capstone_submissions
+--   AS PERMISSIVE FOR SELECT TO authenticated
+--   USING (has_role((select auth.uid()),'admin'::app_role)
+--          OR user_id = (select auth.uid()));
+
+-- -----------------------------------------------------------------------------
+-- public.scholarship_redemptions  (authenticated, SELECT)
+--   (The separate scholarship_redemptions_admin_insert INSERT policy is NOT part
+--    of the SELECT overlap — leave it untouched.)
+--   BEFORE:
+--     scholarship_redemptions_admin_select SELECT USING has_role((select auth.uid()),'admin')
+--     scholarship_redemptions_own_select   SELECT USING ((select auth.uid()) = user_id)
+--   AFTER:
+-- -----------------------------------------------------------------------------
+-- DROP POLICY scholarship_redemptions_admin_select ON public.scholarship_redemptions;
+-- DROP POLICY scholarship_redemptions_own_select   ON public.scholarship_redemptions;
+-- CREATE POLICY scholarship_redemptions_select_merged ON public.scholarship_redemptions
+--   AS PERMISSIVE FOR SELECT TO authenticated
+--   USING (has_role((select auth.uid()),'admin'::app_role)
+--          OR (select auth.uid()) = user_id);
+
+
+-- =============================================================================
+-- GROUP CLASS B — WRITE-RISK: {admin FOR ALL} + {FOR SELECT}. Access-preserving
+-- consolidation requires splitting admin writes into FOR INSERT/UPDATE/DELETE and
+-- merging only SELECT. RECOMMEND DEFER — benefit is negligible, risk is real.
+-- The pattern is shown once in full for team_skus; the rest follow identically,
+-- substituting each table's SELECT USING condition.
+-- =============================================================================
+
+-- -----------------------------------------------------------------------------
+-- public.team_skus  (reference pattern)
+--   BEFORE:
+--     "team_skus admin all"         ALL    TO authenticated  USING has_role(...,'admin')  CHECK has_role(...,'admin')
+--     "team_skus public read active" SELECT TO public         USING (active = true)
+--   AFTER (admin writes preserved as per-command policies; reads merged):
+-- -----------------------------------------------------------------------------
+-- DROP POLICY "team_skus admin all"          ON public.team_skus;
+-- DROP POLICY "team_skus public read active" ON public.team_skus;
+-- -- admin writes (split out of FOR ALL; admin-only, unchanged semantics):
+-- CREATE POLICY team_skus_admin_insert ON public.team_skus AS PERMISSIVE FOR INSERT TO authenticated
+--   WITH CHECK (has_role((select auth.uid()),'admin'::app_role));
+-- CREATE POLICY team_skus_admin_update ON public.team_skus AS PERMISSIVE FOR UPDATE TO authenticated
+--   USING (has_role((select auth.uid()),'admin'::app_role))
+--   WITH CHECK (has_role((select auth.uid()),'admin'::app_role));
+-- CREATE POLICY team_skus_admin_delete ON public.team_skus AS PERMISSIVE FOR DELETE TO authenticated
+--   USING (has_role((select auth.uid()),'admin'::app_role));
+-- -- merged read (admin OR the original public-read condition):
+-- CREATE POLICY team_skus_select_merged ON public.team_skus AS PERMISSIVE FOR SELECT TO public
+--   USING (has_role((select auth.uid()),'admin'::app_role) OR active = true);
+
+-- -----------------------------------------------------------------------------
+-- public.blog_post_faqs  (SELECT read cond differs: published-or-admin)
+--   BEFORE:
+--     "Admins can manage FAQs"                 ALL    TO authenticated USING/CHECK has_role(...,'admin')
+--     "Public can read FAQs for published posts" SELECT TO {anon,authenticated}
+--         USING EXISTS(blog_posts bp WHERE bp.id=post_id AND (bp.status='published' OR has_role(...,'admin')))
+--   AFTER: split admin writes (as team_skus pattern, admin-only INSERT/UPDATE/DELETE)
+--          + merged SELECT TO {anon,authenticated}:
+-- -----------------------------------------------------------------------------
+-- (admin INSERT/UPDATE/DELETE policies as above, on public.blog_post_faqs)
+-- CREATE POLICY blog_post_faqs_select_merged ON public.blog_post_faqs
+--   AS PERMISSIVE FOR SELECT TO anon, authenticated
+--   USING (has_role((select auth.uid()),'admin'::app_role)
+--          OR EXISTS (SELECT 1 FROM blog_posts bp
+--                     WHERE bp.id = blog_post_faqs.post_id
+--                       AND (bp.status = 'published'
+--                            OR has_role((select auth.uid()),'admin'::app_role))));
+
+-- -----------------------------------------------------------------------------
+-- public.blog_slug_redirects  (role = public; public read is USING true)
+--   BEFORE:
+--     blog_slug_redirects_admin_all    ALL    TO public USING/CHECK has_role(...,'admin')
+--     blog_slug_redirects_select_public SELECT TO public USING (true)
+--   AFTER: admin INSERT/UPDATE/DELETE (admin-only) + merged SELECT USING (true).
+--          Since public read is already unconditional (true), the merged SELECT is
+--          simply USING (true); admin writes split out as the reference pattern.
+-- -----------------------------------------------------------------------------
+-- (admin INSERT/UPDATE/DELETE policies on public.blog_slug_redirects, TO public)
+-- CREATE POLICY blog_slug_redirects_select_merged ON public.blog_slug_redirects
+--   AS PERMISSIVE FOR SELECT TO public USING (true);
+
+-- -----------------------------------------------------------------------------
+-- public.course_media  (authenticated SELECT; NOTE: do NOT drop this table —
+--   see drop_empty_unreferenced_tables.sql, it is referenced by get_module_manifest)
+--   BEFORE:
+--     course_media_admin_all              ALL    TO authenticated USING/CHECK has_role(...,'admin')
+--     course_media_select_enrolled_or_admin SELECT TO authenticated
+--         USING (has_entitlement((select auth.uid()), course_code) OR is_admin((select auth.uid())))
+--     course_media_deny_anon              SELECT TO anon USING (false)   -- separate role, leave as-is
+--   AFTER: admin INSERT/UPDATE/DELETE + merged authenticated SELECT:
+-- -----------------------------------------------------------------------------
+-- (admin INSERT/UPDATE/DELETE on public.course_media, TO authenticated)
+-- CREATE POLICY course_media_select_merged ON public.course_media
+--   AS PERMISSIVE FOR SELECT TO authenticated
+--   USING (has_role((select auth.uid()),'admin'::app_role)
+--          OR has_entitlement((select auth.uid()), course_code)
+--          OR is_admin((select auth.uid())));
+
+-- -----------------------------------------------------------------------------
+-- public.enterprise_seat_bands  (SELECT read cond: active = true, TO public)
+--   BEFORE: "enterprise bands admin all" ALL TO authenticated;
+--           "enterprise bands public read active" SELECT TO public USING (active = true)
+--   AFTER: admin INSERT/UPDATE/DELETE + merged SELECT TO public
+--          USING (has_role((select auth.uid()),'admin') OR active = true)
+-- -----------------------------------------------------------------------------
+
+-- -----------------------------------------------------------------------------
+-- public.seat_pools  (SELECT USING is the admin-OR-owner-OR-email expression)
+--   BEFORE: seat_pools_admin_write ALL TO authenticated USING/CHECK has_role(...,'admin');
+--           seat_pools_select SELECT TO public
+--             USING (has_role(...,'admin') OR admin_user_id=(select auth.uid())
+--                    OR (admin_user_id IS NULL AND current_verified_email() IS NOT NULL
+--                        AND lower(btrim(admin_email)) = current_verified_email()))
+--   AFTER: admin INSERT/UPDATE/DELETE + merged SELECT TO public using the existing
+--          seat_pools_select USING verbatim (it ALREADY includes the admin branch,
+--          so the merged SELECT USING is exactly seat_pools_select's USING).
+-- -----------------------------------------------------------------------------
+
+-- -----------------------------------------------------------------------------
+-- public.seat_redemptions  (analogous to seat_pools; SELECT USING already includes
+--   the admin branch + owner + email-ownership via the seat_pools EXISTS subquery)
+--   BEFORE: seat_redemptions_admin_write ALL TO authenticated; seat_redemptions_select SELECT TO public
+--   AFTER: admin INSERT/UPDATE/DELETE + merged SELECT TO public using the existing
+--          seat_redemptions_select USING verbatim.
+-- -----------------------------------------------------------------------------
+
+-- -----------------------------------------------------------------------------
+-- public.user_entitlements  (authenticated SELECT)
+--   BEFORE: ue_admin_all ALL TO authenticated USING/CHECK has_role(...,'admin');
+--           ue_user_read_own SELECT TO authenticated
+--             USING (user_id=(select auth.uid()) AND status='active'
+--                    AND (expires_at IS NULL OR expires_at > now()))
+--   AFTER: admin INSERT/UPDATE/DELETE + merged SELECT TO authenticated
+--          USING (has_role(...,'admin') OR (user_id=(select auth.uid()) AND status='active'
+--                 AND (expires_at IS NULL OR expires_at > now())))
+-- -----------------------------------------------------------------------------
+
+
+-- =============================================================================
+-- GROUP CLASS C — SPECIAL: deny-all + admin read. RECOMMEND LEAVE AS-IS.
+-- =============================================================================
+-- public.processed_events  (authenticated)
+--   BEFORE:
+--     processed_events_authenticated_none ALL    TO authenticated USING (false) CHECK (false)  -- deny all writes+reads
+--     "Admins can view processed events"  SELECT TO authenticated USING has_role(...,'admin')
+--   Net effect: authenticated writes = denied; authenticated SELECT = admin-only
+--   (false OR has_role). A single-policy merge cannot preserve "writes fully
+--   denied even for admin" without re-introducing an admin write path (DELETE has
+--   no WITH CHECK). Keep the two policies; the perf cost is one extra `false`
+--   evaluation. DO NOT consolidate.
+-- =============================================================================
+
+-- =============================================================================
+-- Summary: 11 groups. 2 are SAFE read-only merges (capstone_submissions,
+-- scholarship_redemptions). 8 are {admin FOR ALL}+{SELECT} write-risk merges
+-- requiring the split pattern. 1 (processed_events) should be left as-is.
+-- RECOMMEND DEFER all of them — low benefit, real write-access risk.
+-- =============================================================================

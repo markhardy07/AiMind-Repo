@@ -2,6 +2,30 @@
 
 Prioritized hardening and cleanup plan for the AiMindSync Supabase/Postgres database. Overall database health is good; the items below are incremental improvements surfaced by the Supabase Performance and Security advisors.
 
+## Tier-1 — APPLIED to production (2026-12-18)
+
+The Tier-1 (safe, high-value) fixes have been **applied to the live database** on 2026-12-18. Migration recorded live as `20261218193641` (repo file `20261218193000_...`):
+
+- **2 `capstone_submissions` FK covering indexes** (`course_id`, `module_id`).
+- **2 RLS `auth.uid()` policy wraps** — the flagged policies now use `(select auth.uid())` so the planner evaluates the call once per statement instead of once per row.
+
+Advisor result after apply: **`unindexed_foreign_keys` and `auth_rls_initplan` both cleared.**
+
+## Remaining items — status (staged, NOT applied to prod)
+
+The remaining best-practice changes are staged as **reviewed, version-controlled SQL under `docs/sql/`** and have **not** been applied to production. Each must be reviewed/tested first.
+
+| Item | Script / location | Risk | Decision / action still needed |
+| --- | --- | --- | --- |
+| Drop 7 empty, unreferenced tables | `docs/sql/drop_empty_unreferenced_tables.sql` | **Destructive** | Confirm none is a pending (not-yet-shipped) feature before applying. `course_media` was **excluded** (referenced by `get_module_manifest`). |
+| Revoke EXECUTE on admin/internal SECURITY DEFINER funcs | `docs/sql/revoke_security_definer_execute.sql` | Defense-in-depth | Verify no admin-frontend call path (admins are `authenticated`) before revoking from `authenticated`; 5 admin funcs + `claim_orphaned_seat_pools` (anon-only). |
+| Consolidate ~11 multiple-permissive-policy groups | `docs/sql/consolidate_permissive_policies.sql` | **Write-access risk** | **Recommend defer.** 2 safe SELECT merges; 8 require splitting a `FOR ALL` admin policy; `processed_events` leave as-is. Test every command as anon/user/admin. |
+| Move `vector` extension `public` → `extensions` | `docs/sql/move_vector_to_extensions.sql` | **RAG risk** | Test embeddings (`match_module_chunks`) in a branch/staging first; previously deferred to the January baseline (`security/ignored-findings.json`). |
+| Harden function `search_path` | `docs/sql/harden_function_search_path.sql` | Low | Run the diagnostic, review emitted `ALTER FUNCTION ... SET search_path=''`, then apply. |
+| RLS `auth.*()` wraps (remaining ~68 beyond Tier-1) | `docs/sql/rls_wrap_auth_calls.sql` | Low | Run the diagnostic, review, apply the emitted `ALTER POLICY` statements. |
+| Auth & platform hardening (dashboard-only) | Supabase Dashboard — no migration | Mixed | Owner (Mark): leaked-password protection (HIGH), MFA, OTP/email-link expiry, SSL enforcement, PITR/backups, network restrictions, percentage-based connection pooling. |
+| ~51 unused indexes | advisor `unused_index` | Low | **Revisit in ~60–90 days** after more production traffic; drop only confirmed-redundant ones individually — do **not** bulk-drop. |
+
 ## Shipped in this change set
 
 Migrations (forward-only, idempotent):
