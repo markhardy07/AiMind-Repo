@@ -45,3 +45,42 @@ These live in the Supabase dashboard and have no SQL migration equivalent:
 - **Apply the migrations to the live DB out-of-band.** CI does **not** apply migrations — run `supabase db push` (or the team's usual deploy process).
 - **Run the 3 `docs/sql/` scripts in the Supabase SQL editor** and review their printed output before executing any of the generated statements.
 - **Make the dashboard settings changes** listed above (percentage-based connections, leaked-password protection, OTP/MFA review).
+
+## Remaining best-practices backlog — 2026-12-18 review
+
+Grouped by who acts and where, because most of what remains is **not** a code migration. Nothing in this backlog has been applied to the live database or opened as a PR yet.
+
+### Group A — Auth & platform hardening (Supabase Dashboard; owner: Mark; no migration possible)
+
+Standard Supabase Security/Auth-advisor items that a SQL/migration review cannot catch or fix:
+
+- **Leaked-password protection (HaveIBeenPwned)** — enable in Authentication → Password settings; rejects known-breached passwords; off by default. **Priority: HIGH** (cheap, pure security win). *(already tracked above under "Dashboard-only settings"; called out here as the highest-value dashboard item.)*
+- **MFA options** — review enabled factors (TOTP at minimum) under Authentication. **Priority: medium.** *(already tracked above.)*
+- **OTP / email-link expiry** — Supabase recommends email OTP expiry under 1 hour; the default is often longer. Set under Authentication → Email. **Priority: medium.** *(already tracked above.)*
+- **SSL enforcement on database connections** — Settings → Database → "Enforce SSL on incoming connections". **Priority: medium.**
+- **Point-in-time recovery (PITR) / backup retention** — confirm retention matches a production revenue system's needs. **Priority: medium** (plan-dependent).
+- **Network restrictions** — if no third party needs direct Postgres access, restrict allowed IPs. **Priority: low.**
+- **Connection pooling = percentage-based** — switch from an absolute 10 connections so it scales (from the original audit). **Priority: low.** *(already tracked above.)*
+
+### Group B — Live-DB SQL (owner: a session with Supabase SQL editor / MCP; generated, not yet applied)
+
+These scripts already exist in `docs/sql/` and apply nothing on their own — run each against the live DB, review the emitted statements, then apply. *(All three are already tracked above under "Shipped in this change set" and "Priority order"; listed here for backlog completeness.)*
+
+- `rls_wrap_auth_calls.sql` — wrap the ~68 per-row `auth.*()` RLS-initplan warnings.
+- `rls_consolidate_permissive_policies.sql` — consolidate the ~18 duplicate permissive SELECT policies.
+- `harden_function_search_path.sql` — set `search_path = ''` on SECURITY DEFINER / public functions that lack it (a Security-advisor warning not called out in the original audit).
+
+### Group C — Confirm-then-act (investigation, low risk)
+
+- Confirm the 4 RLS-enabled, no-policy tables (`growth_metrics_weekly`, `mailerlite_event_ledger`, `marketing_signup_rate_limit`, `module_transcript_chunks`) are intentionally service-role-only and not silently breaking a client read. *(already tracked above under "Priority order" #1.)*
+- Check `pg_views` / catalogs for any **SECURITY DEFINER views** that bypass RLS (Supabase flags these; not in the original audit, and distinct from the SECURITY DEFINER *function* audit already tracked above).
+- Classify clutter tables before dropping (`function_backups`, `policy_backups`, `uat_discussions`, `smoke_test_runs`, and empty scaffolding): "pending feature" vs "dead". *(already tracked above under "Deferred by decision".)*
+- Unused indexes (~40): revisit after more production traffic; drop only confirmed-redundant ones. *(already tracked above.)*
+
+### Group D — Deferred by decision
+
+- Move the `vector` extension from `public` → `extensions` (recorded in `security/ignored-findings.json`; deferred to the January baseline). *(already tracked above under "Deferred by decision".)*
+
+### Genuinely new vs the original audit
+
+Items that are **new beyond the original audit**: **leaked-password protection**, **MFA**, **OTP expiry**, **SSL enforcement**, **PITR / backups**, **network restrictions**, the **SECURITY DEFINER-views check**, and framing **function `search_path` hardening** as a Security-advisor item. (The first three are already carried in this doc's "Dashboard-only settings" section above as dashboard follow-ups.) Everything else in this backlog consolidates or confirms prior findings.

@@ -68,6 +68,25 @@ BEGIN
 END;
 $fn$;
 
+-- Session-local helper: TRUE when expr still contains a BARE (unwrapped)
+-- auth.<fn>() call. It first strips calls that are ALREADY wrapped — both the
+-- aliased form Postgres deparses to, `( SELECT auth.uid() AS uid )`, and the
+-- alias-less `( select auth.uid() )` — then checks whether any direct auth.*()
+-- call remains. This is what decides whether a policy needs an ALTER, and it is
+-- robust to Postgres's canonical deparse formatting (see note in the DO block).
+CREATE OR REPLACE FUNCTION pg_temp.has_bare_auth_call(expr text)
+RETURNS boolean
+LANGUAGE plpgsql
+AS $fn$
+DECLARE
+  s text := COALESCE(expr, '');
+BEGIN
+  s := regexp_replace(s, '\(\s*select\s+auth\.[a-z_]+\(\)\s+as\s+[a-z_]+\s*\)', '', 'gi');
+  s := regexp_replace(s, '\(\s*select\s+auth\.[a-z_]+\(\)\s*\)', '', 'gi');
+  RETURN s ~* 'auth\.(uid|jwt|role|email)\(\)';
+END;
+$fn$;
+
 DO $$
 DECLARE
   r              record;
@@ -91,9 +110,15 @@ BEGIN
     new_qual  := pg_temp.wrap_auth_calls(r.qual);
     new_check := pg_temp.wrap_auth_calls(r.with_check);
 
-    -- Emit only when wrapping actually changed something (i.e. a bare call existed).
-    IF new_qual IS DISTINCT FROM r.qual
-       OR new_check IS DISTINCT FROM r.with_check THEN
+    -- Emit only when a BARE (unwrapped) auth.*() call actually exists. We do NOT
+    -- compare new_qual against r.qual: Postgres deparses an already-wrapped call
+    -- as `( SELECT auth.uid() AS uid )`, which never equals the normalized
+    -- `(select auth.uid())` the rewriter produces, so that comparison would flag
+    -- every already-fixed policy on each run. has_bare_auth_call() ignores the
+    -- already-wrapped calls and only reports genuine bare calls, so re-running
+    -- after the ALTERs are applied correctly emits nothing.
+    IF pg_temp.has_bare_auth_call(r.qual)
+       OR pg_temp.has_bare_auth_call(r.with_check) THEN
       n_found := n_found + 1;
       stmt := format('ALTER POLICY %I ON %I.%I', r.policyname, r.schemaname, r.tablename);
       IF r.qual IS NOT NULL THEN
